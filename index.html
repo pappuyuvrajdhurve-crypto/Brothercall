@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brothers Call</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #111; color: #eee; }
+  .box { padding: 16px; max-width: 520px; margin: 0 auto; }
+  input, button { font-size: 16px; padding: 12px; margin: 6px 0; border-radius: 8px; border: 0; }
+  input { width: 100%; box-sizing: border-box; }
+  button { background: #2d6cdf; color: #fff; }
+  button.red { background: #d33; }
+  .hidden { display: none; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
+  .on { background: #2ecc40; }
+  .off { background: #e33; }
+  #videos { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  video { width: 100%; background: #000; border-radius: 8px; }
+  .req { background: #222; padding: 10px; border-radius: 8px; margin: 6px 0; }
+  #msg { color: #fc6; }
+  #locations a, #history a { color: #6cf; }
+  .loc { background: #222; padding: 8px; border-radius: 8px; margin: 6px 0; }
+</style>
+</head>
+<body>
+<div class="box">
+
+  <div id="login">
+    <h2>Brothers Call</h2>
+    <input id="name" placeholder="Aapka naam">
+    <input id="pass" type="password" placeholder="Room password">
+    <button onclick="joinRoom()">Jodein</button>
+    <h3>Pichhli baar</h3>
+    <div id="history"></div>
+  </div>
+
+  <div id="call" class="hidden">
+    <div id="requests"></div>
+    <div id="controls">
+      <button id="muteBtn" onclick="toggleMute()">Mute</button>
+      <button id="camBtn" onclick="toggleCam()">Camera chalu</button>
+      <button id="shareBtn" onclick="toggleShare()">Screen share</button>
+      <button id="locBtn" onclick="toggleLocation()">Location bhejein</button>
+      <button class="red" onclick="hangUp()">Hang up</button>
+    </div>
+    <h3>Online</h3>
+    <div id="people"></div>
+    <div id="videos"></div>
+    <h3>Location</h3>
+    <div id="locations"></div>
+  </div>
+
+  <p id="msg"></p>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const socket = io();
+const peers = {};
+let myStream = null;
+let camTrack = null;
+let screenStream = null;
+let myId = null;
+let knownPeople = [];
+const everSeen = {};
+
+const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+function say(t) { document.getElementById('msg').textContent = t || ''; }
+
+async function joinRoom() {
+  const name = document.getElementById('name').value.trim();
+  const password = document.getElementById('pass').value;
+  if (!name || !password) { say('Naam aur password dono likhein'); return; }
+  try {
+    myStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: false });
+  } catch (e) {
+    say('Mic ki permission chahiye. Browser mein allow karein.');
+    return;
+  }
+  socket.emit('join', { name, password });
+  say('Jud rahe hain...');
+}
+
+socket.on('join-error', (t) => { say(t); });
+socket.on('waiting', () => say('Andar wale kisi ke accept karne ka intezaar...'));
+
+socket.on('admitted', async ({ you, peers: existing }) => {
+  myId = you;
+  say('');
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('call').classList.remove('hidden');
+  for (const p of existing) await makePeer(p.id, p.name);
+});
+
+socket.on('join-request', ({ id, name }) => {
+  const div = document.createElement('div');
+  div.className = 'req';
+  div.id = 'req-' + id;
+  const label = document.createElement('div');
+  label.textContent = name + ' judna chahta hai';
+  const yes = document.createElement('button');
+  yes.textContent = 'Accept';
+  yes.onclick = () => { socket.emit('accept', id); div.remove(); };
+  const no = document.createElement('button');
+  no.textContent = 'Reject';
+  no.className = 'red';
+  no.onclick = () => { socket.emit('reject', id); div.remove(); };
+  div.append(label, yes, no);
+  document.getElementById('requests').appendChild(div);
+});
+
+socket.on('online-list', (list) => {
+  knownPeople = list;
+  list.forEach((p) => { everSeen[p.id] = p.name; });
+  drawPeople();
+});
+
+function drawPeople() {
+  const box = document.getElementById('people');
+  box.innerHTML = '';
+  const onlineIds = new Set(knownPeople.map((p) => p.id));
+  for (const id in everSeen) {
+    const row = document.createElement('div');
+    const dot = document.createElement('span');
+    dot.className = 'dot ' + (onlineIds.has(id) ? 'on' : 'off');
+    const nm = document.createElement('span');
+    nm.textContent = everSeen[id] + (id === myId ? ' (aap)' : '');
+    row.append(dot, nm);
+    box.appendChild(row);
+  }
+}
+
+async function makePeer(id, name) {
+  if (peers[id]) return peers[id];
+  const pc = new RTCPeerConnection(rtcConfig);
+  const entry = { pc, name, camSender: null, shareSender: null };
+  peers[id] = entry;
+
+  myStream.getTracks().forEach((t) => pc.addTrack(t, myStream));
+  if (camTrack) entry.camSender = pc.addTrack(camTrack, new MediaStream([camTrack]));
+  if (screenStream) entry.shareSender = pc.addTrack(screenStream.getVideoTracks()[0], screenStream);
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) socket.emit('signal', { to: id, data: { candidate: e.candidate } });
+  };
+
+  pc.ontrack = (e) => {
+    const stream = e.streams[0];
+    if (e.track.kind === 'audio') {
+      if (!entry.audioEl) {
+        entry.audioEl = document.createElement('audio');
+        entry.audioEl.autoplay = true;
+        entry.audioEl.playsInline = true;
+        document.body.appendChild(entry.audioEl);
+      }
+      entry.audioEl.srcObject = stream;
+    } else {
+      const v = document.createElement('video');
+      v.autoplay = true;
+      v.playsInline = true;
+      v.srcObject = new MediaStream([e.track]);
+      document.getElementById('videos').appendChild(v);
+      const remove = () => v.remove();
+      e.track.onended = remove;
+      e.track.onmute = remove;
+      e.track.onunmute = () => document.getElementById('videos').appendChild(v);
+    }
+  };
+
+  pc.onnegotiationneeded = async () => {
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('signal', { to: id, data: { sdp: pc.localDescription } });
+    } catch (err) { console.log(err); }
+  };
+  return entry;
+}
+
+socket.on('signal', async ({ from, name, data }) => {
+  const entry = peers[from] || await makePeer(from, name);
+  const pc = entry.pc;
+  if (data.sdp) {
+    if (data.sdp.type === 'offer' && pc.signalingState !== 'stable') {
+      await pc.setLocalDescription({ type: 'rollback' });
+    }
+    await pc.setRemoteDescription(data.sdp);
+    if (data.sdp.type === 'offer') {
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('signal', { to: from, data: { sdp: pc.localDescription } });
+    }
+  } else if (data.candidate) {
+    try { await pc.addIceCandidate(data.candidate); } catch (e) {}
+  }
+});
+
+socket.on('peer-left', (id) => {
+  const e = peers[id];
+  if (!e) return;
+  e.pc.close();
+  if (e.audioEl) e.audioEl.remove();
+  delete peers[id];
+});
+
+function toggleMute() {
+  const t = myStream.getAudioTracks()[0];
+  t.enabled = !t.enabled;
+  document.getElementById('muteBtn').textContent = t.enabled ? 'Mute' : 'Unmute';
+}
+
+async function toggleCam() {
+  const btn = document.getElementById('camBtn');
+  if (camTrack) {
+    for (const id in peers) {
+      const p = peers[id];
+      if (p.camSender) { try { p.pc.removeTrack(p.camSender); } catch (e) {} p.camSender = null; }
+    }
+    camTrack.stop();
+    camTrack = null;
+    btn.textContent = 'Camera chalu';
+    return;
+  }
+  try {
+    const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+    camTrack = cam.getVideoTracks()[0];
+    for (const id in peers) {
+      peers[id].camSender = peers[id].pc.addTrack(camTrack, cam);
+    }
+    btn.textContent = 'Camera band';
+  } catch (e) {
+    say('Camera ki permission chahiye.');
+  }
+}
+
+async function toggleShare() {
+  const btn = document.getElementById('shareBtn');
+  if (screenStream) { stopShare(); return; }
+  if (!navigator.mediaDevices.getDisplayMedia) {
+    say('Is phone ke browser mein screen share nahi chalta. Android par Chrome try karein.');
+    return;
+  }
+  try {
+    screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    const track = screenStream.getVideoTracks()[0];
+    for (const id in peers) {
+      peers[id].shareSender = peers[id].pc.addTrack(track, screenStream);
+    }
+    track.onended = stopShare;
+    btn.textContent = 'Share band karein';
+  } catch (e) {
+    say('Screen share shuru nahi ho paya.');
+  }
+}
+
+function stopShare() {
+  if (!screenStream) return;
+  for (const id in peers) {
+    const p = peers[id];
+    if (p.shareSender) { try { p.pc.removeTrack(p.shareSender); } catch (e) {} p.shareSender = null; }
+  }
+  screenStream.getTracks().forEach((t) => t.stop());
+  screenStream = null;
+  document.getElementById('shareBtn').textContent = 'Screen share';
+}
+
+let watchId = null;
+
+function toggleLocation() {
+  const btn = document.getElementById('locBtn');
+  if (watchId !== null) {
+    navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+    btn.textContent = 'Location bhejein';
+    return;
+  }
+  if (!navigator.geolocation) { say('Is browser mein location nahi chalti.'); return; }
+  watchId = navigator.geolocation.watchPosition(
+    (pos) => {
+      const lat = pos.coords.latitude;
+      const lng = pos.coords.longitude;
+      socket.emit('location', { lat, lng });
+      localStorage.setItem('myLast', JSON.stringify({ lat, lng, time: Date.now() }));
+    },
+    () => say('Location ki permission chahiye, Allow karein.'),
+    { enableHighAccuracy: true, maximumAge: 10000 }
+  );
+  btn.textContent = 'Location band karein';
+}
+
+socket.on('location', ({ id, name, lat, lng }) => {
+  let row = document.getElementById('loc-' + id);
+  if (!row) {
+    row = document.createElement('div');
+    row.className = 'loc';
+    row.id = 'loc-' + id;
+    document.getElementById('locations').appendChild(row);
+  }
+  row.textContent = '';
+  const a = document.createElement('a');
+  a.href = 'https://www.google.com/maps?q=' + lat + ',' + lng;
+  a.target = '_blank';
+  a.textContent = name + ' ki location map par dekhein';
+  row.appendChild(a);
+  const all = JSON.parse(localStorage.getItem('theirLast') || '{}');
+  all[name] = { lat, lng, time: Date.now() };
+  localStorage.setItem('theirLast', JSON.stringify(all));
+});
+
+function showHistory() {
+  const box = document.getElementById('history');
+  box.textContent = '';
+  const all = JSON.parse(localStorage.getItem('theirLast') || '{}');
+  const names = Object.keys(all);
+  if (names.length === 0) { box.textContent = 'Abhi kuch save nahi hai.'; return; }
+  for (const name of names) {
+    const d = new Date(all[name].time).toLocaleString('hi-IN');
+    const row = document.createElement('div');
+    row.className = 'loc';
+    const a = document.createElement('a');
+    a.href = 'https://www.google.com/maps?q=' + all[name].lat + ',' + all[name].lng;
+    a.target = '_blank';
+    a.textContent = name + ' ki aakhri location, ' + d;
+    row.appendChild(a);
+    box.appendChild(row);
+  }
+}
+showHistory();
+
+function hangUp() {
+  location.reload();
+}
+</script>
+</body>
+</html>
