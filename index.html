@@ -1,0 +1,459 @@
+const express = require('express');
+const http = require('http');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+
+// ---- Render ke Environment mein ye values daalni hain ----
+// ROOM_PASSWORD  : room ka password (code mein kabhi mat likhna)
+// TURN_URLS      : jaise turn:host:3478,turns:host:5349 (comma se alag)
+// TURN_USERNAME  : TURN ka username
+// TURN_CREDENTIAL: TURN ka password
+const ROOM_PASSWORD = process.env.ROOM_PASSWORD || '';
+const TURN_URLS = (process.env.TURN_URLS || '').split(',').map((s) => s.trim()).filter(Boolean);
+const TURN_USERNAME = process.env.TURN_USERNAME || '';
+const TURN_CREDENTIAL = process.env.TURN_CREDENTIAL || '';
+const MAX_PEOPLE = 5;
+const RING_TIMEOUT_MS = 30000;
+const TOKEN_LIFE_MS = 12 * 60 * 60 * 1000;
+
+if (!ROOM_PASSWORD) console.log('CHETAVNI: ROOM_PASSWORD set nahi hai, koi andar nahi aa payega.');
+if (!TURN_URLS.length) console.log('CHETAVNI: TURN set nahi hai, alag network par call fail ho sakti hai.');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server);
+
+app.use(express.static(__dirname));
+app.get('/health', (req, res) => res.send('ok'));
+
+// Browser ko ICE servers ki list yahin se milti hai, secrets code mein nahi
+app.get('/ice', (req, res) => {
+  const token = String(req.query.t || '');
+  if (!tokens.has(token) || tokens.get(token).exp < Date.now()) {
+    res.status(401).json({ error: 'session khatam' });
+    return;
+  }
+  const iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+  if (TURN_URLS.length) {
+    iceServers.push({ urls: TURN_URLS, username: TURN_USERNAME, credential: TURN_CREDENTIAL });
+  }
+  res.json({ iceServers, turnConfigured: TURN_URLS.length > 0 });
+});
+
+// ---- password ka rate limit ----
+const attempts = new Map(); // ip -> { count, first, blockedUntil }
+function tooMany(ip) {
+  const now = Date.now();
+  const a = attempts.get(ip);
+  return !!(a && a.blockedUntil && a.blockedUntil > now);
+}
+function noteFail(ip) {
+  const now = Date.now();
+  let a = attempts.get(ip);
+  if (!a || now - a.first > 10 * 60 * 1000) a = { count: 0, first: now, blockedUntil: 0 };
+  a.count += 1;
+  if (a.count >= 5) a.blockedUntil = now + 10 * 60 * 1000;
+  attempts.set(ip, a);
+}
+function passwordOk(given) {
+  if (!ROOM_PASSWORD) return false;
+  const a = crypto.createHash('sha256').update(String(given)).digest();
+  const b = crypto.createHash('sha256').update(ROOM_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+// ---- chhote samay ke session token ----
+const tokens = new Map(); // token -> { exp, name }
+function newToken(name) {
+  const t = crypto.randomBytes(24).toString('hex');
+  tokens.set(t, { exp: Date.now() + TOKEN_LIFE_MS, name });
+  return t;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [t, v] of tokens) if (v.exp < now) tokens.delete(t);
+}, 10 * 60 * 1000);
+
+// ---- logon ki state ----
+// people: socketId -> { name, admitted, state, callWith, ringTimer }
+// state: online, ringing, busy, in-call (offline = list mein hai hi nahi)
+const people = new Map();
+const everSeen = new Map(); // naam -> aakhri baar kab dikha
+
+function admittedList() {
+  return [...people.entries()]
+    .filter(([, p]) => p.admitted)
+    .map(([id, p]) => ({ id, name: p.name, state: p.state }));
+}
+
+function sendList() {
+  const list = admittedList();
+  for (const [id, p] of people) {
+    if (p.admitted) io.to(id).emit('online-list', list);
+  }
+}
+
+function clearRing(p) {
+  if (p && p.ringTimer) { clearTimeout(p.ringTimer); p.ringTimer = null; }
+}
+
+function endCallFor(id, reason) {
+  const p = people.get(id);
+  if (!p) return;
+  clearRing(p);
+  const other = p.callWith;
+  p.callWith = null;
+  if (p.admitted) p.state = 'online';
+  if (other) {
+    const o = people.get(other);
+    if (o && o.callWith === id) {
+      clearRing(o);
+      o.callWith = null;
+      o.state = 'online';
+      io.to(other).emit('call-ended', { from: id, reason });
+    }
+  }
+}
+
+io.on('connection', (socket) => {
+  const ip = socket.handshake.headers['x-forwarded-for']
+    ? String(socket.handshake.headers['x-forwarded-for']).split(',')[0].trim()
+    : socket.handshake.address;
+
+  socket.on('join', ({ name, password }) => {
+    if (tooMany(ip)) {
+      socket.emit('join-error', 'Bahut koshish ho gayi. 10 minute baad dobara try karein.');
+      return;
+    }
+    if (!passwordOk(password)) {
+      noteFail(ip);
+      socket.emit('join-error', 'Password galat hai');
+      return;
+    }
+    const cleanName = String(name || 'Dost').trim().slice(0, 20) || 'Dost';
+
+    // ek hi naam se do session: purane ko hata do, naye ko alag pehchaan do
+    for (const [id, p] of people) {
+      if (p.name.toLowerCase() === cleanName.toLowerCase() && id !== socket.id) {
+        endCallFor(id, 'duplicate');
+        io.to(id).emit('join-error', 'Isi naam se doosre phone par login ho gaya');
+        people.delete(id);
+        io.emit('peer-left', id);
+      }
+    }
+
+    const token = newToken(cleanName);
+    const admittedCount = admittedList().length;
+
+    if (admittedCount === 0) {
+      people.set(socket.id, { name: cleanName, admitted: true, state: 'online', callWith: null, ringTimer: null });
+      everSeen.set(cleanName, Date.now());
+      socket.emit('admitted', { you: socket.id, peers: [], token });
+      sendList();
+      return;
+    }
+    if (admittedCount >= MAX_PEOPLE) {
+      socket.emit('join-error', 'Room bhar gaya hai');
+      return;
+    }
+    people.set(socket.id, { name: cleanName, admitted: false, state: 'waiting', callWith: null, ringTimer: null });
+    socket.emit('waiting', { token });
+    for (const [id, p] of people) {
+      if (p.admitted) io.to(id).emit('join-request', { id: socket.id, name: cleanName });
+    }
+  });
+
+  socket.on('accept', (id) => {
+    const me = people.get(socket.id);
+    const them = people.get(id);
+    if (!me || !me.admitted || !them || them.admitted) return;
+    if (admittedList().length >= MAX_PEOPLE) return;
+    them.admitted = true;
+    them.state = 'online';
+    everSeen.set(them.name, Date.now());
+    const peers = admittedList().filter((p) => p.id !== id);
+    io.to(id).emit('admitted', { you: id, peers });
+    sendList();
+  });
+
+  socket.on('reject', (id) => {
+    const me = people.get(socket.id);
+    if (!me || !me.admitted) return;
+    io.to(id).emit('join-error', 'Aapki request reject ho gayi');
+    people.delete(id);
+  });
+
+  // ---- calling: ring, answer, decline, cancel ----
+  socket.on('call-user', (to) => {
+    const me = people.get(socket.id);
+    const them = people.get(to);
+    if (!me || !me.admitted || !them || !them.admitted || to === socket.id) return;
+
+    // dono ek saath ek doosre ko call karein: seedha jod do, duplicate mat banao
+    if (me.state === 'ringing' && me.callWith === to && them.state === 'ringing' && them.callWith === socket.id) {
+      clearRing(me); clearRing(them);
+      me.state = 'in-call'; them.state = 'in-call';
+      io.to(socket.id).emit('call-connected', { with: to, name: them.name, initiator: true });
+      io.to(to).emit('call-connected', { with: socket.id, name: me.name, initiator: false });
+      sendList();
+      return;
+    }
+    if (me.state !== 'online') {
+      socket.emit('call-failed', 'Aap pehle se kisi call mein hain');
+      return;
+    }
+    if (them.state !== 'online') {
+      socket.emit('call-failed', them.name + ' abhi busy hain');
+      return;
+    }
+    me.state = 'ringing'; me.callWith = to;
+    them.state = 'ringing'; them.callWith = socket.id;
+    io.to(to).emit('incoming-call', { from: socket.id, name: me.name });
+    me.ringTimer = setTimeout(() => {
+      if (me.state === 'ringing' && me.callWith === to) {
+        io.to(socket.id).emit('call-failed', them.name + ' ne jawab nahi diya');
+        io.to(to).emit('call-ended', { from: socket.id, reason: 'timeout' });
+        endCallFor(socket.id, 'timeout');
+        sendList();
+      }
+    }, RING_TIMEOUT_MS);
+    sendList();
+  });
+
+  socket.on('answer-call', (from) => {
+    const me = people.get(socket.id);
+    const caller = people.get(from);
+    if (!me || !caller) return;
+    if (me.state !== 'ringing' || me.callWith !== from || caller.callWith !== socket.id) return;
+    clearRing(me); clearRing(caller);
+    me.state = 'in-call'; caller.state = 'in-call';
+    io.to(from).emit('call-connected', { with: socket.id, name: me.name, initiator: true });
+    io.to(socket.id).emit('call-connected', { with: from, name: caller.name, initiator: false });
+    sendList();
+  });
+
+  socket.on('decline-call', (from) => {
+    const me = people.get(socket.id);
+    if (!me || me.callWith !== from) return;
+    io.to(from).emit('call-failed', me.name + ' ne call kaat di');
+    endCallFor(socket.id, 'declined');
+    sendList();
+  });
+
+  socket.on('cancel-call', () => {
+    const me = people.get(socket.id);
+    if (!me || me.state !== 'ringing') return;
+    endCallFor(socket.id, 'cancelled');
+    sendList();
+  });
+
+  socket.on('hang-up', () => {
+    endCallFor(socket.id, 'hangup');
+    sendList();
+  });
+
+  // WebRTC ka sandesh seedha doosre tak
+  socket.on('signal', ({ to, data }) => {
+    const me = people.get(socket.id);
+    if (!me || !me.admitted) return;
+    io.to(to).emit('signal', { from: socket.id, name: me.name, data });
+  });
+
+  // location sirf tab jaati hai jab vyakti khud button dabaye
+  socket.on('location', ({ lat, lng }) => {
+    const me = people.get(socket.id);
+    if (!me || !me.admitted) return;
+    if (typeof lat !== 'number' || typeof lng !== 'number') return;
+    for (const [id, p] of people) {
+      if (p.admitted && id !== socket.id) {
+        io.to(id).emit('location', { id: socket.id, name: me.name, lat, lng });
+      }
+    }
+  });
+
+  socket.on('disconnect', () => {
+    endCallFor(socket.id, 'left');
+    people.delete(socket.id);
+    io.emit('peer-left', socket.id);
+    sendList();
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log('Chal raha hai: ' + PORT));
+    <!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050810">
+<title>Brothers Call</title>
+<style>
+  :root {
+    --bg: #050810; --ice: #4CC9F0; --violet: #7B2FF7;
+    --glass: rgba(255,255,255,0.08); --glass-line: rgba(255,255,255,0.16);
+    --text: #FFFFFF; --text2: #A8B2C1; --online: #2ECC71; --danger: #FF4757;
+    --grad: linear-gradient(135deg, #4CC9F0 0%, #7B2FF7 100%);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    background: var(--bg); color: var(--text); overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+  .serif { font-family: 'Bodoni Moda', 'Didot', Georgia, serif; font-weight: 500; letter-spacing: -0.01em; }
+
+  /* peeche ka chamakta hua glow */
+  .glow { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+  .orb { position: absolute; border-radius: 50%; filter: blur(70px); opacity: .55; will-change: transform; }
+  .orb.a { width: 60vmax; height: 60vmax; left: -20vmax; top: -22vmax; background: radial-gradient(circle, #4CC9F0 0%, transparent 65%); animation: driftA 16s ease-in-out infinite alternate; }
+  .orb.b { width: 62vmax; height: 62vmax; right: -24vmax; bottom: -26vmax; background: radial-gradient(circle, #7B2FF7 0%, transparent 65%); animation: driftB 19s ease-in-out infinite alternate; }
+  @keyframes driftA { to { transform: translate(8vmax, 6vmax) scale(1.12); } }
+  @keyframes driftB { to { transform: translate(-7vmax, -8vmax) scale(1.1); } }
+
+  .wrap { position: relative; z-index: 1; max-width: 560px; margin: 0 auto; padding: 18px 16px calc(32px + env(safe-area-inset-bottom)); }
+  .topbar { display: flex; align-items: center; justify-content: space-between; padding: 6px 2px 18px; }
+  .brand { font-size: 28px; }
+  .brand small { font-family: 'Inter', sans-serif; font-size: 13px; color: var(--text2); margin-left: 8px; letter-spacing: 0; }
+
+  .card {
+    background: var(--glass); border: 1px solid var(--glass-line); border-radius: 22px;
+    padding: 18px; margin: 12px 0;
+    -webkit-backdrop-filter: blur(22px) saturate(140%); backdrop-filter: blur(22px) saturate(140%);
+    box-shadow: 0 10px 40px rgba(0,0,0,.35);
+  }
+  .card h3 { margin: 0 0 12px; font-size: 13px; font-weight: 600; color: var(--text2); letter-spacing: .14em; text-transform: uppercase; }
+  h1.hero { font-size: clamp(44px, 14vw, 72px); line-height: .95; margin: 14px 0 8px; }
+  h1.hero span { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p.sub { color: var(--text2); margin: 0 0 14px; line-height: 1.5; }
+
+  input { width: 100%; font-size: 16px; padding: 14px 16px; margin: 6px 0; color: var(--text);
+    background: rgba(255,255,255,0.06); border: 1px solid var(--glass-line); border-radius: 14px; outline: none; transition: border-color .25s, box-shadow .25s; }
+  input::placeholder { color: var(--text2); }
+  input:focus { border-color: var(--ice); box-shadow: 0 0 0 3px rgba(76,201,240,.18); }
+
+  button { font: inherit; font-size: 15px; font-weight: 600; color: #fff; border: 0; cursor: pointer; padding: 13px 20px; border-radius: 999px;
+    background: var(--grad); box-shadow: 0 8px 26px rgba(123,47,247,.35); transition: transform .15s ease, box-shadow .25s ease, opacity .2s; }
+  button:active { transform: scale(.96); }
+  button.ghost { background: var(--glass); border: 1px solid var(--glass-line); box-shadow: none; }
+  button.red { background: var(--danger); box-shadow: 0 8px 26px rgba(255,71,87,.35); }
+  button.green { background: var(--online); box-shadow: 0 8px 26px rgba(46,204,113,.3); }
+  button.small { padding: 9px 16px; font-size: 14px; }
+  button.full { width: 100%; margin-top: 8px; }
+  button:disabled { opacity: .5; }
+
+  .hidden { display: none !important; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 10px; flex: none; }
+  .dot.on { background: var(--online); box-shadow: 0 0 0 0 rgba(46,204,113,.6); animation: pulse 2s infinite; }
+  .dot.off { background: var(--danger); }
+  @keyframes pulse { 70% { box-shadow: 0 0 0 9px rgba(46,204,113,0); } 100% { box-shadow: 0 0 0 0 rgba(46,204,113,0); } }
+
+  .person { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,.06); }
+  .person:last-child { border-bottom: 0; }
+  .person .who { display: flex; align-items: center; min-width: 0; }
+  .person .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .person .st { color: var(--text2); font-size: 12px; margin-left: 8px; }
+
+  .req { background: rgba(123,47,247,.14); border: 1px solid rgba(123,47,247,.4); border-radius: 16px; padding: 12px; margin: 8px 0; animation: rise .4s ease; }
+  .req .row { display: flex; gap: 8px; margin-top: 8px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+
+  /* aati hui call ki screen */
+  .ring { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    background: rgba(5,8,16,.88); -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px); text-align: center; padding: 24px; }
+  .ring .avatar { width: 112px; height: 112px; border-radius: 50%; background: var(--grad); display: flex; align-items: center; justify-content: center; font-size: 48px; position: relative; }
+  .ring .avatar::before, .ring .avatar::after { content: ''; position: absolute; inset: 0; border-radius: 50%; border: 2px solid var(--ice); animation: ripple 2s ease-out infinite; }
+  .ring .avatar::after { animation-delay: 1s; }
+  @keyframes ripple { from { transform: scale(1); opacity: .8; } to { transform: scale(1.9); opacity: 0; } }
+  .ring .btns { display: flex; gap: 18px; margin-top: 10px; }
+  .ring .btns button { min-width: 120px; }
+
+  /* call ke dauraan */
+  .quality { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; padding: 6px 12px; border-radius: 999px; background: var(--glass); border: 1px solid var(--glass-line); }
+  .bars { display: inline-flex; gap: 2px; align-items: flex-end; height: 14px; }
+  .bars i { width: 3px; background: rgba(255,255,255,.25); border-radius: 2px; }
+  .bars i:nth-child(1) { height: 5px; } .bars i:nth-child(2) { height: 8px; } .bars i:nth-child(3) { height: 11px; } .bars i:nth-child(4) { height: 14px; }
+  .q-good i { background: var(--online); } .q-ok i:nth-child(-n+2) { background: #F5B041; } .q-ok i:nth-child(n+3) { background: rgba(255,255,255,.25); }
+  .q-bad i:nth-child(1) { background: var(--danger); } .q-bad i:nth-child(n+2) { background: rgba(255,255,255,.25); }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
+  #videos { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  video { width: 100%; background: #000; border-radius: 16px; border: 1px solid var(--glass-line); }
+  .note { color: var(--text2); font-size: 12.5px; line-height: 1.5; margin-top: 10px; }
+  .banner { padding: 12px 14px; border-radius: 14px; font-size: 14px; line-height: 1.45; margin: 10px 0; }
+  .banner.warn { background: rgba(245,176,65,.12); border: 1px solid rgba(245,176,65,.45); color: #FAD7A0; }
+  #msg { color: #FAD7A0; min-height: 20px; font-size: 14px; }
+  .loc { background: rgba(255,255,255,.05); padding: 10px 12px; border-radius: 12px; margin: 6px 0; }
+  .loc a, #history a { color: var(--ice); }
+
+  /* server jaagte waqt loading screen */
+  #boot { position: fixed; inset: 0; z-index: 30; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; text-align: center; padding: 24px; transition: opacity .5s; }
+  #boot.gone { opacity: 0; pointer-events: none; }
+  .spinner { width: 46px; height: 46px; border-radius: 50%; border: 3px solid rgba(255,255,255,.12); border-top-color: var(--ice); animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* scroll par dheere se ubharna */
+  .reveal { opacity: 0; transform: translateY(26px); transition: opacity .9s cubic-bezier(.22,1,.36,1), transform .9s cubic-bezier(.22,1,.36,1); }
+  .reveal.in { opacity: 1; transform: none; }
+  @media (prefers-reduced-motion: reduce) { .orb, .dot.on, .ring .avatar::before, .ring .avatar::after { animation: none; } .reveal { opacity: 1; transform: none; transition: none; } }
+</style>
+</head>
+<body>
+<div class="glow"><div class="orb a"></div><div class="orb b"></div></div>
+
+<div id="boot">
+  <div class="spinner"></div>
+  <div class="serif" style="font-size:30px">Brothers Call</div>
+  <div id="bootTxt" style="color:var(--text2)">Server jaag raha hai, thoda ruko...</div>
+</div>
+
+<div class="wrap">
+  <div class="topbar"><div class="brand serif">Brothers Call<small>private room</small></div><div id="statusPill" class="quality hidden"></div></div>
+
+  <div id="login">
+    <h1 class="hero serif reveal">Pass <span>bulao.</span><br>Baat karo.</h1>
+    <p class="sub reveal">Sirf aap, bhai aur dost. Awaaz pehle, video aapki marzi.</p>
+    <div class="card reveal">
+      <input id="name" placeholder="Aapka naam" autocomplete="off">
+      <input id="pass" type="password" placeholder="Room password">
+      <button class="full" onclick="joinRoom()">Jodein</button>
+      <p id="msg"></p>
+    </div>
+    <div id="turnWarn" class="banner warn hidden"></div>
+    <div class="card reveal"><h3>Pichhli baar</h3><div id="history"></div></div>
+    <p class="note">Dhyaan rakhein: website ya tab band hone par aapko incoming call ki ghanti nahi aayegi. Call lene ke liye ye page khula rakhein.</p>
+  </div>
+
+  <div id="call" class="hidden">
+    <div id="requests"></div>
+    <div id="turnWarn2" class="banner warn hidden"></div>
+    <div class="card" id="callCard">
+      <h3>Call</h3>
+      <div id="callInfo" style="color:var(--text2)">Kisi ke naam par Call dabayein.</div>
+      <div class="controls hidden" id="controls">
+        <button class="ghost" id="muteBtn" onclick="toggleMute()">Mute</button>
+        <button class="ghost" id="camBtn" onclick="toggleCam()">Video chalu</button>
+        <button class="ghost" id="shareBtn" onclick="toggleShare()">Screen share</button>
+        <button class="red" onclick="hangUp()">Hang up</button>
+      </div>
+      <button class="red full hidden" id="cancelBtn" onclick="cancelCall()">Call rok dein</button>
+      <div id="videos"></div>
+    </div>
+    <div class="card"><h3>Online</h3><div id="people"></div></div>
+    <div class="card"><h3>Location</h3>
+      <button class="ghost small" id="locBtn" onclick="toggleLocation()">Location bhejein</button>
+      <div id="locations"></div>
+    </div>
+    <p class="note">Tab ya website band hone par ghanti nahi bajegi. Screen share sirf Android Chrome jaise browsers par chalta hai.</p>
+  </div>
+</div>
+
+<div id="ringScreen" class="ring hidden">
+  <div class="avatar serif" id="ringAvatar">?</div>
+  <div class="serif" style="font-size:34px" id="ringName">...</div>
+  <div style="color:var(--text2)">Aapko call kar rahe hain</div>
+  <div class="btns">
+    <button class="red" onclick="declineCall()">Kaato</button>
+    <button class="green" onclick="answerCall()">Uthao</button>
+  </div>
+</div>
