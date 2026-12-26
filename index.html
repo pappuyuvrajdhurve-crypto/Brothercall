@@ -29,7 +29,7 @@ video{width:100%;border-radius:18px;background:#000;aspect-ratio:16/9;object-fit
 <button id="joinBtn" style="width:100%">Enter lobby</button><p id="joinMsg" class="muted"></p></div></div></section>
 
 <section id="lobby" class="card hidden"><h2>Lobby — who is online</h2><div id="people"></div>
-<p class="muted">Press Call beside a name. Their phone will ring; they can accept or reject.</p>
+<p class="muted">Choose Audio Call (no camera) or Video Call beside a name. Their phone will ring; they can accept or reject.</p>
 <div class="row"><button class="secondary" id="locBtn">Share my location</button><span id="locMsg" class="muted"></span></div></section>
 
 <section id="callCard" class="card hidden"><h2 id="callTitle">Call</h2>
@@ -47,7 +47,7 @@ video{width:100%;border-radius:18px;background:#000;aspect-ratio:16/9;object-fit
 
 <script>
 const $=id=>document.getElementById(id), socket=io();
-let stream=null,pc=null,token='',myId='',peerId='',incomingFrom='',screenTrack=null,lowNet=false;
+let stream=null,pc=null,token='',myId='',peerId='',incomingFrom='',screenTrack=null,lowNet=false,currentCallType='video';
 async function getMedia(){ if(stream) return stream;
  const audioOnly=$('audioOnly').checked;
  try{ stream=await navigator.mediaDevices.getUserMedia({audio:true,video:audioOnly?false:{width:{ideal:1280},height:{ideal:720}}}); }
@@ -65,22 +65,33 @@ socket.on('admitted',d=>{myId=d.you; if(d.token)token=d.token;
 socket.on('online-list',list=>{ $('people').innerHTML='';
  list.filter(p=>p.id!==myId).forEach(p=>{ const div=document.createElement('div');div.className='person';
   div.innerHTML='<span><span class="dot"></span>'+p.name.replace(/[<>&]/g,'')+' <span class="muted">('+p.state+')</span></span>';
-  const b=document.createElement('button');b.textContent='Call';b.disabled=p.state!=='online';
-  b.onclick=()=>{peerId=p.id;$('callMsg').textContent='Ringing '+p.name+'…';showCall(p.name);socket.emit('call-user',p.id);};
-  div.appendChild(b);$('people').appendChild(div);});
+  const wrap=document.createElement('span');wrap.className='row';
+  [['audio','📞 Audio Call'],['video','🎥 Video Call']].forEach(([type,label])=>{
+   const b=document.createElement('button');b.textContent=label;b.disabled=p.state!=='online';
+   if(type==='audio')b.className='secondary';
+   b.onclick=()=>{peerId=p.id;currentCallType=type;applyCallType();
+    $('callMsg').textContent='Ringing '+p.name+' ('+type+' call)…';showCall(p.name);
+    socket.emit('call-user',{to:p.id,callType:type});};
+   wrap.appendChild(b);});
+  div.appendChild(wrap);$('people').appendChild(div);});
  if(!$('people').children.length)$('people').innerHTML='<p class="muted">Nobody else online yet. Ask your brother to open this page and enter the lobby.</p>';});
-function showCall(name){$('callCard').classList.remove('hidden');$('callTitle').textContent='Call with '+name;}
-socket.on('incoming-call',({from,name})=>{incomingFrom=from;$('incomingName').textContent=name+' is calling…';
+function showCall(name){$('callCard').classList.remove('hidden');$('callTitle').textContent=(currentCallType==='audio'?'Audio call':'Video call')+' with '+name;}
+function applyCallType(){const audio=currentCallType==='audio';
+ document.querySelectorAll('#callCard video').forEach(v=>v.style.display=audio?'none':'');
+ if(stream)stream.getVideoTracks().forEach(t=>t.enabled=!audio);
+ $('camBtn').disabled=audio;$('shareBtn').disabled=audio;
+ $('camBtn').textContent=audio?'Camera off (audio call)':'Camera off';}
+socket.on('incoming-call',({from,name,callType})=>{incomingFrom=from;currentCallType=callType==='audio'?'audio':'video';$('incomingName').textContent=name+' is '+(currentCallType==='audio'?'audio calling 📞':'video calling 🎥')+'…';
  $('incoming').style.display='grid'; if(navigator.vibrate)navigator.vibrate([300,150,300]);});
 $('acceptBtn').onclick=()=>{$('incoming').style.display='none';socket.emit('answer-call',incomingFrom);};
 $('declineBtn').onclick=()=>{$('incoming').style.display='none';socket.emit('decline-call',incomingFrom);};
 socket.on('call-failed',m=>{$('callMsg').textContent=m;});
 socket.on('call-ended',()=>{cleanup();$('callMsg').textContent='Call ended.';});
-socket.on('call-connected',async({with:id,name,initiator})=>{peerId=id;showCall(name);await startPeer(initiator);});
+socket.on('call-connected',async({with:id,name,initiator,callType})=>{peerId=id;currentCallType=callType==='audio'?'audio':'video';showCall(name);await startPeer(initiator);applyCallType();});
 async function ice(){ try{const r=await fetch('/ice?t='+encodeURIComponent(token));const j=await r.json();return j.iceServers||[];}
  catch(e){return[{urls:'stun:stun.l.google.com:19302'}];} }
 async function startPeer(initiator){ await getMedia(); pc=new RTCPeerConnection({iceServers:await ice()});
- stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+ stream.getTracks().filter(t=>currentCallType==='video'||t.kind!=='video').forEach(t=>pc.addTrack(t,stream));
  pc.ontrack=e=>{$('remote').srcObject=e.streams[0];};
  pc.onicecandidate=e=>{if(e.candidate)socket.emit('signal',{to:peerId,data:{candidate:e.candidate}});};
  pc.onconnectionstatechange=()=>{$('callMsg').textContent='Connection: '+pc.connectionState;

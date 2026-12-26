@@ -8,7 +8,7 @@ const { Server } = require('socket.io');
 // TURN_URLS      : jaise turn:host:3478,turns:host:5349 (comma se alag)
 // TURN_USERNAME  : TURN ka username
 // TURN_CREDENTIAL: TURN ka password
-const ROOM_PASSWORD = process.env.ROOM_PASSWORD || '';
+const ROOM_PASSWORD = process.env.ROOM_PASSWORD || '@05555'; // fallback set by owner request; prefer Render env ROOM_PASSWORD
 const TURN_URLS = (process.env.TURN_URLS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const TURN_USERNAME = process.env.TURN_USERNAME || '';
 const TURN_CREDENTIAL = process.env.TURN_CREDENTIAL || '';
@@ -16,7 +16,7 @@ const MAX_PEOPLE = 5;
 const RING_TIMEOUT_MS = 30000;
 const TOKEN_LIFE_MS = 12 * 60 * 60 * 1000;
 
-if (!ROOM_PASSWORD) console.log('CHETAVNI: ROOM_PASSWORD set nahi hai, koi andar nahi aa payega.');
+if (!process.env.ROOM_PASSWORD) console.log('CHETAVNI: ROOM_PASSWORD env set nahi hai, fallback password chal raha hai. Render env mein strong password set karo.');
 if (!TURN_URLS.length) console.log('CHETAVNI: TURN set nahi hai, alag network par call fail ho sakti hai.');
 
 const app = express();
@@ -184,7 +184,9 @@ io.on('connection', (socket) => {
   });
 
   // ---- calling: ring, answer, decline, cancel ----
-  socket.on('call-user', (to) => {
+  socket.on('call-user', (payload) => {
+    const to = typeof payload === 'string' ? payload : payload && payload.to;
+    const callType = payload && payload.callType === 'audio' ? 'audio' : 'video';
     const me = people.get(socket.id);
     const them = people.get(to);
     if (!me || !me.admitted || !them || !them.admitted || to === socket.id) return;
@@ -193,8 +195,8 @@ io.on('connection', (socket) => {
     if (me.state === 'ringing' && me.callWith === to && them.state === 'ringing' && them.callWith === socket.id) {
       clearRing(me); clearRing(them);
       me.state = 'in-call'; them.state = 'in-call';
-      io.to(socket.id).emit('call-connected', { with: to, name: them.name, initiator: true });
-      io.to(to).emit('call-connected', { with: socket.id, name: me.name, initiator: false });
+      io.to(socket.id).emit('call-connected', { with: to, name: them.name, initiator: true, callType: me.callType || callType });
+      io.to(to).emit('call-connected', { with: socket.id, name: me.name, initiator: false, callType: me.callType || callType });
       sendList();
       return;
     }
@@ -206,9 +208,9 @@ io.on('connection', (socket) => {
       socket.emit('call-failed', them.name + ' abhi busy hain');
       return;
     }
-    me.state = 'ringing'; me.callWith = to;
-    them.state = 'ringing'; them.callWith = socket.id;
-    io.to(to).emit('incoming-call', { from: socket.id, name: me.name });
+    me.state = 'ringing'; me.callWith = to; me.callType = callType;
+    them.state = 'ringing'; them.callWith = socket.id; them.callType = callType;
+    io.to(to).emit('incoming-call', { from: socket.id, name: me.name, callType });
     me.ringTimer = setTimeout(() => {
       if (me.state === 'ringing' && me.callWith === to) {
         io.to(socket.id).emit('call-failed', them.name + ' ne jawab nahi diya');
@@ -227,8 +229,8 @@ io.on('connection', (socket) => {
     if (me.state !== 'ringing' || me.callWith !== from || caller.callWith !== socket.id) return;
     clearRing(me); clearRing(caller);
     me.state = 'in-call'; caller.state = 'in-call';
-    io.to(from).emit('call-connected', { with: socket.id, name: me.name, initiator: true });
-    io.to(socket.id).emit('call-connected', { with: from, name: caller.name, initiator: false });
+    io.to(from).emit('call-connected', { with: socket.id, name: me.name, initiator: true, callType: caller.callType || 'video' });
+    io.to(socket.id).emit('call-connected', { with: from, name: caller.name, initiator: false, callType: caller.callType || 'video' });
     sendList();
   });
 
