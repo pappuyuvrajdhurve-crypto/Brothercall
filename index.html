@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>BrotherCall</title>
+<script src="/socket.io/socket.io.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(1000px 600px at 20% 0%,#2b3a67,#0b1020 60%);color:#fff;min-height:100dvh}
+.wrap{max-width:980px;margin:auto;padding:20px}
+h1{font-weight:700;letter-spacing:.5px}.card{background:rgba(255,255,255,.08);backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.18);border-radius:24px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.35);margin:16px 0}
+input,button,select{font:inherit;border-radius:14px;padding:12px 16px;border:1px solid rgba(255,255,255,.25)}
+input{background:rgba(0,0,0,.25);color:#fff;width:100%;margin:8px 0}
+button{background:#4f7cff;color:#fff;border:0;cursor:pointer}button.secondary{background:rgba(255,255,255,.15)}button.danger{background:#e5484d}button:disabled{opacity:.5}
+video{width:100%;border-radius:18px;background:#000;aspect-ratio:16/9;object-fit:cover}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:700px){.grid{grid-template-columns:1fr}}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.person{display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid rgba(255,255,255,.12)}
+.dot{width:10px;height:10px;border-radius:50%;background:#35d07f;display:inline-block;margin-right:8px}.muted{color:#c7cede}.hidden{display:none}
+#incoming{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;place-items:center;z-index:9}#incoming .card{width:min(92vw,420px);text-align:center}
+</style></head><body><div class="wrap">
+<h1>BrotherCall</h1><p class="muted">Private family calling. Password first, lobby next — call only when you press Call.</p>
+
+<section id="joinCard" class="card"><h2>1. Check camera &amp; mic</h2>
+<div class="grid"><div><video id="preview" autoplay muted playsinline></video>
+<div class="row"><button id="previewBtn">Allow camera &amp; mic</button>
+<label><input type="checkbox" id="joinMuted" style="width:auto"> Join muted</label>
+<label><input type="checkbox" id="audioOnly" style="width:auto"> Audio only (low network)</label></div>
+<p id="permMsg" class="muted">Preview is optional — you can join audio-only.</p></div>
+<div><h2>2. Enter room</h2><input id="name" placeholder="Your name" autocomplete="name">
+<input id="password" type="password" placeholder="Room password" autocomplete="current-password">
+<button id="joinBtn" style="width:100%">Enter lobby</button><p id="joinMsg" class="muted"></p></div></div></section>
+
+<section id="lobby" class="card hidden"><h2>Lobby — who is online</h2><div id="people"></div>
+<p class="muted">Press Call beside a name. Their phone will ring; they can accept or reject.</p>
+<div class="row"><button class="secondary" id="locBtn">Share my location</button><span id="locMsg" class="muted"></span></div></section>
+
+<section id="callCard" class="card hidden"><h2 id="callTitle">Call</h2>
+<div class="grid"><video id="remote" autoplay playsinline></video><video id="local" autoplay muted playsinline></video></div>
+<div class="row" style="margin-top:12px">
+<button class="secondary" id="muteBtn">Mute</button><button class="secondary" id="camBtn">Camera off</button>
+<button class="secondary" id="shareBtn">Share screen</button><button class="secondary" id="speakerBtn">Speaker</button>
+<button class="secondary" id="lowBtn">Low network: off</button><button class="danger" id="hangBtn">Hang up</button></div>
+<p id="callMsg" class="muted"></p></section>
+</div>
+
+<div id="incoming"><div class="card"><h2 id="incomingName">Incoming call</h2>
+<div class="row" style="justify-content:center"><button id="acceptBtn">Accept</button>
+<button class="danger" id="declineBtn">Reject</button></div></div></div>
+
+<script>
+const $=id=>document.getElementById(id), socket=io();
+let stream=null,pc=null,token='',myId='',peerId='',incomingFrom='',screenTrack=null,lowNet=false;
+async function getMedia(){ if(stream) return stream;
+ const audioOnly=$('audioOnly').checked;
+ try{ stream=await navigator.mediaDevices.getUserMedia({audio:true,video:audioOnly?false:{width:{ideal:1280},height:{ideal:720}}}); }
+ catch(e){ stream=await navigator.mediaDevices.getUserMedia({audio:true,video:false}); $('permMsg').textContent='Camera not available — audio only.'; }
+ if($('joinMuted').checked) stream.getAudioTracks().forEach(t=>t.enabled=false);
+ $('preview').srcObject=stream; $('local').srcObject=stream; return stream; }
+$('previewBtn').onclick=async()=>{try{await getMedia();$('permMsg').textContent='Camera & mic ready.';}catch(e){$('permMsg').textContent='Permission denied. Allow mic in browser settings, or join muted.';}};
+$('joinBtn').onclick=async()=>{ await getMedia().catch(()=>null);
+ socket.emit('join',{name:$('name').value.trim(),password:$('password').value}); $('joinMsg').textContent='Checking…'; };
+socket.on('join-error',m=>{$('joinMsg').textContent=m;});
+socket.on('waiting',d=>{token=d.token;$('joinMsg').textContent='Waiting for someone inside to let you in…';});
+socket.on('join-request',({id,name})=>{ if(confirm(name+' wants to join. Allow?')) socket.emit('accept',id); else socket.emit('reject',id); });
+socket.on('admitted',d=>{myId=d.you; if(d.token)token=d.token;
+ $('joinCard').classList.add('hidden');$('lobby').classList.remove('hidden');});
+socket.on('online-list',list=>{ $('people').innerHTML='';
+ list.filter(p=>p.id!==myId).forEach(p=>{ const div=document.createElement('div');div.className='person';
+  div.innerHTML='<span><span class="dot"></span>'+p.name.replace(/[<>&]/g,'')+' <span class="muted">('+p.state+')</span></span>';
+  const b=document.createElement('button');b.textContent='Call';b.disabled=p.state!=='online';
+  b.onclick=()=>{peerId=p.id;$('callMsg').textContent='Ringing '+p.name+'…';showCall(p.name);socket.emit('call-user',p.id);};
+  div.appendChild(b);$('people').appendChild(div);});
+ if(!$('people').children.length)$('people').innerHTML='<p class="muted">Nobody else online yet. Ask your brother to open this page and enter the lobby.</p>';});
+function showCall(name){$('callCard').classList.remove('hidden');$('callTitle').textContent='Call with '+name;}
+socket.on('incoming-call',({from,name})=>{incomingFrom=from;$('incomingName').textContent=name+' is calling…';
+ $('incoming').style.display='grid'; if(navigator.vibrate)navigator.vibrate([300,150,300]);});
+$('acceptBtn').onclick=()=>{$('incoming').style.display='none';socket.emit('answer-call',incomingFrom);};
+$('declineBtn').onclick=()=>{$('incoming').style.display='none';socket.emit('decline-call',incomingFrom);};
+socket.on('call-failed',m=>{$('callMsg').textContent=m;});
+socket.on('call-ended',()=>{cleanup();$('callMsg').textContent='Call ended.';});
+socket.on('call-connected',async({with:id,name,initiator})=>{peerId=id;showCall(name);await startPeer(initiator);});
+async function ice(){ try{const r=await fetch('/ice?t='+encodeURIComponent(token));const j=await r.json();return j.iceServers||[];}
+ catch(e){return[{urls:'stun:stun.l.google.com:19302'}];} }
+async function startPeer(initiator){ await getMedia(); pc=new RTCPeerConnection({iceServers:await ice()});
+ stream.getTracks().forEach(t=>pc.addTrack(t,stream));
+ pc.ontrack=e=>{$('remote').srcObject=e.streams[0];};
+ pc.onicecandidate=e=>{if(e.candidate)socket.emit('signal',{to:peerId,data:{candidate:e.candidate}});};
+ pc.onconnectionstatechange=()=>{$('callMsg').textContent='Connection: '+pc.connectionState;
+   if(pc.connectionState==='disconnected'||pc.connectionState==='failed') setLow(true);};
+ if(initiator){const offer=await pc.createOffer();await pc.setLocalDescription(offer);
+   socket.emit('signal',{to:peerId,data:{sdp:pc.localDescription}});} }
+socket.on('signal',async({from,data})=>{ if(!pc)await startPeer(false);
+ if(data.sdp){await pc.setRemoteDescription(data.sdp);
+  if(data.sdp.type==='offer'){const ans=await pc.createAnswer();await pc.setLocalDescription(ans);
+   socket.emit('signal',{to:from,data:{sdp:pc.localDescription}});}}
+ if(data.candidate)try{await pc.addIceCandidate(data.candidate);}catch(e){} });
+function cleanup(){if(pc){pc.close();pc=null;}$('remote').srcObject=null;peerId='';}
+$('hangBtn').onclick=()=>{socket.emit('hang-up');socket.emit('cancel-call');cleanup();$('callCard').classList.add('hidden');};
+$('muteBtn').onclick=e=>{const t=stream&&stream.getAudioTracks()[0];if(t){t.enabled=!t.enabled;e.target.textContent=t.enabled?'Mute':'Unmute';}};
+$('camBtn').onclick=e=>{const t=stream&&stream.getVideoTracks()[0];if(t){t.enabled=!t.enabled;e.target.textContent=t.enabled?'Camera off':'Camera on';}};
+$('shareBtn').onclick=async()=>{try{const s=await navigator.mediaDevices.getDisplayMedia({video:true});screenTrack=s.getVideoTracks()[0];
+ const sender=pc&&pc.getSenders().find(x=>x.track&&x.track.kind==='video');
+ if(sender)await sender.replaceTrack(screenTrack);$('local').srcObject=s;
+ screenTrack.onended=async()=>{const cam=stream.getVideoTracks()[0];if(sender&&cam)await sender.replaceTrack(cam);$('local').srcObject=stream;};
+ }catch(e){$('callMsg').textContent='Screen share not available on this device.';}};
+$('speakerBtn').onclick=async()=>{try{if($('remote').setSinkId)await $('remote').setSinkId('');$('callMsg').textContent='Speaker: use phone volume / audio output button.';}
+ catch(e){$('callMsg').textContent='Speaker switch not supported here — use phone audio button.';}};
+function setLow(on){lowNet=on;$('lowBtn').textContent='Low network: '+(on?'on (audio-first)':'off');
+ const t=stream&&stream.getVideoTracks()[0];if(t)t.enabled=!on;
+ if(on)$('callMsg').textContent='Low network — video paused, audio continues.';}
+$('lowBtn').onclick=()=>setLow(!lowNet);
+$('locBtn').onclick=()=>{navigator.geolocation.getCurrentPosition(p=>{
+ socket.emit('location',{lat:p.coords.latitude,lng:p.coords.longitude});
+ $('locMsg').textContent='Location shared.';},()=>$('locMsg').textContent='Location permission denied.');};
+socket.on('location',({name,lat,lng})=>{$('locMsg').innerHTML=name+': <a style="color:#9db8ff" target="_blank" href="https://maps.google.com/?q='+lat+','+lng+'">open map</a>';});
+</script></body></html>
